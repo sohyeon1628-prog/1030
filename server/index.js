@@ -107,6 +107,17 @@ const ipHash = (req) => sha(SALT + ":" + ipOf(req));
 // 차단은 두 가지로 한다: 로그인한 사용자는 계정 단위("u:번호"), 로그인하지 않은 경우는 접속 주소의 해시
 const uidOf = (req) => accounts.userOf(req)?.id || null;
 const senderBlocked = (req) => { const b = readBlocked(), u = uidOf(req); return b.includes(ipHash(req)) || (u != null && b.includes("u:" + u)); };
+
+// ── 이용 통계(누적): 편지가 만료돼 지워져도 숫자는 남는다(kv "stats"). 보낸 사람은 계정("u:번호") 또는 IP 해시로만 센다 ──
+const readStats = () => { try { const v = JSON.parse(db.kvGet("stats")); if (v) return v; } catch { /* 처음 */ } return { since: Date.now(), letters: 0, senders: [], opened: 0, opens: 0, reactions: 0, voices: 0, days: {} }; };
+function bump(fields, sender) {
+  const st = readStats(), day = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);   // 한국 날짜
+  for (const [k, n] of Object.entries(fields)) st[k] = (st[k] || 0) + n;
+  if (fields.letters) { st.days ||= {}; st.days[day] = (st.days[day] || 0) + fields.letters; }
+  if (sender && !st.senders.includes(sender)) st.senders.push(sender);
+  db.kvSet("stats", JSON.stringify(st));
+}
+const senderKey = (l) => (l.uid != null ? "u:" + l.uid : l.sh);
 const ipOf = (req) => (TRUST_PROXY && req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : req.socket.remoteAddress) || "?";
 
 // ── 호출 제한: 같은 IP가 한 시간에 8통까지만 올릴 수 있다 ──
@@ -175,6 +186,7 @@ async function voices(req, res, parts) {
     if (!buf.length || buf.length > MAX_VOICE) return send(res, 413, { error: "too_large" });
     const vid = newId();
     db.putVoice({ id: vid, mime: m[1], createdAt: Date.now(), expiresAt: Date.now() + 90 * DAY, letters: [] }, buf);
+    bump({ voices: 1 });
     return send(res, 201, { id: vid });
   }
   if (req.method === "GET" && id && validId(id)) {
@@ -193,6 +205,11 @@ async function admin(req, res, parts) {
   if (limited(ipOf(req) + ":admin", 60)) return send(res, 429, { error: "too_many" });
   const a = Buffer.from(sha(String(req.headers["x-admin-token"] || ""))), b = Buffer.from(sha(ADMIN_TOKEN));
   if (!crypto.timingSafeEqual(a, b)) return send(res, 403, { error: "forbidden" });
+  if (req.method === "GET" && parts[2] === "stats") {              // 누적 통계 + 가입자 + 지금 살아 있는 편지
+    const st = readStats(), now = Date.now(); let live = 0, liveOpened = 0;
+    for (const l of db.allLetters()) if (l.expiresAt > now) { live++; if (l.openedAt) liveOpened++; }
+    return send(res, 200, { since: st.since, users: db.counts().users, letters: st.letters, senders: st.senders.length, opened: st.opened, opens: st.opens, reactions: st.reactions, voices: st.voices, days: st.days || {}, live, liveOpened });
+  }
   if (req.method === "GET" && parts[2] === "queue") {
     const out = [];
     for (const l of db.allLetters()) {
@@ -215,14 +232,17 @@ async function admin(req, res, parts) {
 }
 const ADMIN_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>나루 우체국 관리</title>
 <style>body{font:15px/1.6 system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#1f3a4d}input{padding:8px;width:240px}button{padding:6px 12px;margin:2px;cursor:pointer}
-.it{border:1px solid #cde;border-radius:12px;padding:12px 14px;margin:12px 0;background:#fafcfe}.it.hide{background:#fff1ee}.meta{color:#678;font-size:13px}pre{white-space:pre-wrap;margin:8px 0;font:inherit}</style>
+.st{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:8px 0 4px}.st div{border:1px solid #cde;border-radius:12px;padding:10px 12px;background:#fff}.st b{display:block;font-size:24px}.it{border:1px solid #cde;border-radius:12px;padding:12px 14px;margin:12px 0;background:#fafcfe}.it.hide{background:#fff1ee}.meta{color:#678;font-size:13px}pre{white-space:pre-wrap;margin:8px 0;font:inherit}</style>
 <h2>나루 우체국 관리</h2><p class="meta">신고가 들어왔거나 검토 대상으로 표시된 편지입니다. 삭제하면 되돌릴 수 없습니다.</p>
-<p><input id="t" type="password" placeholder="관리자 토큰"> <button id="go">불러오기</button> <span id="msg" class="meta"></span></p><div id="list"></div>
+<p><input id="t" type="password" placeholder="관리자 토큰"> <button id="go">불러오기</button> <span id="msg" class="meta"></span></p>
+<div id="stats"></div><h3>신고 · 검토</h3><div id="list"></div>
 <script>
 const $=(s)=>document.querySelector(s);let tok=sessionStorage.getItem("naru-admin")||"";$("#t").value=tok;
 const api=async(m,p)=>{const r=await fetch("/api/admin/"+p,{method:m,headers:{"X-Admin-Token":tok}});if(!r.ok)throw new Error(r.status);return r.json()};
 async function load(){tok=$("#t").value;sessionStorage.setItem("naru-admin",tok);$("#msg").textContent="";const box=$("#list");box.textContent="";
- try{const{items}=await api("GET","queue");$("#msg").textContent=items.length+"건";
+ try{const s=await api("GET","stats");const pct=(a,b)=>b?Math.round(a/b*100)+"%":"-";
+  $("#stats").innerHTML='<div class="st">'+[["가입자",s.users+"명"],["보낸 편지",s.letters+"통"],["보낸 사람",s.senders+"명"],["열어 본 편지",s.opened+"통 ("+pct(s.opened,s.letters)+")"],["반응",s.reactions+"건"],["녹음",s.voices+"개"],["지금 남은 편지",s.live+"통"]].map(([k,v])=>"<div>"+k+"<b>"+v+"</b></div>").join("")+'</div><p class="meta">'+new Date(s.since).toLocaleDateString("ko-KR")+'부터 센 누적 숫자(가입자 · 남은 편지는 현재 값) · 보낸 사람은 계정 또는 IP 해시 기준</p>';
+  const{items}=await api("GET","queue");$("#msg").textContent=items.length+"건";
   for(const it of items){const d=document.createElement("div");d.className="it"+(it.hidden?" hide":"");
    const m=document.createElement("div");m.className="meta";m.textContent=it.from+" → "+it.to+" · 신고 "+it.reports+"건"+(it.flagged?" · 검토 표시("+it.flagWord+")":"")+(it.voice?" · 녹음"+(it.voiceBlocked?"(재생 막힘)":""):"")+(it.hidden?" · 숨김":"")+" · "+new Date(it.createdAt).toLocaleString("ko-KR");
    const p=document.createElement("pre");p.textContent=it.body;d.append(m,p);
@@ -254,7 +274,7 @@ async function api(req, res, url) {
     const made = makeLetter(await readJson(req), ipHash(req), uidOf(req));
     if (!made) return send(res, 400, { error: "empty" });
     if (made.blocked) return send(res, 400, { error: "blocked" });
-    saveLetter(made.l);
+    saveLetter(made.l); bump({ letters: 1 }, senderKey(made.l));
     return send(res, 201, { id: made.l.id, secret: made.secret, expiresAt: made.l.expiresAt });
   }
   if (req.method === "POST" && id === "batch" && !sub) {          // 여러 사람에게 한 번에 올리기: 하나라도 비어 있으면 하나도 올리지 않는다
@@ -266,7 +286,7 @@ async function api(req, res, url) {
     const sh = ipHash(req), uid = uidOf(req), made = list.map((x) => makeLetter(x, sh, uid));
     if (made.some((m) => !m)) return send(res, 400, { error: "empty" });
     if (made.some((m) => m.blocked)) return send(res, 400, { error: "blocked" });
-    made.forEach((m) => saveLetter(m.l));
+    made.forEach((m) => saveLetter(m.l)); bump({ letters: made.length }, senderKey(made[0].l));
     return send(res, 201, { letters: made.map((m) => ({ id: m.l.id, secret: m.secret, expiresAt: m.l.expiresAt })) });
   }
 
@@ -277,8 +297,9 @@ async function api(req, res, url) {
 
   if (req.method === "GET" && !sub) {                              // 받는 사람이 열기
     if (l.reports >= 3) return send(res, 410, { error: "hidden" });
-    if (!l.openedAt) l.openedAt = Date.now();
-    l.opens++; save(l);
+    const first = !l.openedAt;
+    if (first) l.openedAt = Date.now();
+    l.opens++; save(l); bump({ opens: 1, opened: first ? 1 : 0 });
     return send(res, 200, { from: l.from, to: l.to, body: l.body, paper: l.paper, grade: l.grade, gap: l.gap, scene: l.scene || "island", voice: l.voiceBlocked ? null : l.voice || null, createdAt: l.createdAt, expiresAt: l.expiresAt });
   }
   if (req.method === "GET" && sub === "status") {                  // 보낸 사람이 확인
@@ -293,7 +314,9 @@ async function api(req, res, url) {
     if (limited(ipOf(req) + ":react", 30)) return send(res, 429, { error: "too_many" });
     const b = await readJson(req);
     if (!REACTIONS.has(b.kind) || l.reports >= 3) return send(res, 400, { error: "bad_reaction" });
+    const firstReact = !l.reaction;
     l.reaction = b.kind; l.reactedAt = Date.now(); save(l);
+    if (firstReact) bump({ reactions: 1 });
     return send(res, 200, { ok: true });
   }
   if (req.method === "POST" && sub === "report") {                 // 신고: 같은 사람은 몇 번을 눌러도 1건. 3명이면 편지가 숨겨지고, 녹음은 첫 신고에 재생부터 막는다

@@ -28,6 +28,16 @@ function Game() {
   );
 }
 
+// 방문자 분석: Cloudflare Web Analytics(쿠키 없음). 빌드할 때 VITE_CF_BEACON_TOKEN 환경변수가 있을 때만 켠다.
+const cfToken = import.meta.env.VITE_CF_BEACON_TOKEN;
+if (cfToken) {
+  const s = document.createElement("script");
+  s.defer = true;
+  s.src = "https://static.cloudflareinsights.com/beacon.min.js";
+  s.dataset.cfBeacon = JSON.stringify({ token: cfToken });
+  document.head.appendChild(s);
+}
+
 // 링크(/l/:id)로 들어오면 받는 사람 화면, /privacy는 개인정보 안내, 그 밖에는 게임
 const m = location.pathname.match(/^\/l\/([A-Za-z0-9_-]{12})\/?$/);
 const page = m ? <ReceiveScreen id={m[1]} /> : /^\/privacy\/?$/.test(location.pathname) ? <PrivacyScreen /> : <Game />;
